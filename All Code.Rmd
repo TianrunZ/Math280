@@ -1,0 +1,1708 @@
+---
+title: "Math 280"
+output: html_document
+date: "2026-05-05"
+---
+
+# DG+Imput
+
+```{r}
+t0 <- Sys.time()
+
+library(MASS)
+library(psych)
+library(tidyverse)
+library(gtools)
+library(mice)
+library(future.apply)
+
+Sys.setenv(
+  OMP_NUM_THREADS        = "1",
+  MKL_NUM_THREADS        = "1",
+  OPENBLAS_NUM_THREADS   = "1",
+  VECLIB_MAXIMUM_THREADS = "1"
+)
+options(future.globals.maxSize = 8 * 1024^3)
+
+imputation <- function(d_miss, m = 50, seed = 123) {
+
+  # Split the dataset by treatment
+  d_miss_z0 <- d_miss[d_miss$Z == 0, ]
+  d_miss_z1 <- d_miss[d_miss$Z == 1, ]
+
+  split_imputation <- function(d_sub, sub_seed) {
+
+    pred_matrix <- make.predictorMatrix(d_sub)
+
+    # Only exclude subid.
+    # Y is now kept in the model to improve X imputation quality.
+    cols_to_exclude <- c("subid")
+    for (col in cols_to_exclude) {
+      if (col %in% colnames(pred_matrix)) {
+        pred_matrix[col, ] <- 0 # Not predict this variable
+        pred_matrix[, col] <- 0 # Not use this variable as a predictor
+      }
+    }
+
+    # Exclude Z because it is now a constant
+    if ("Z" %in% colnames(pred_matrix)) {
+      pred_matrix[, "Z"] <- 0
+      pred_matrix["Z", ] <- 0
+    }
+
+    # Y is fully observed, use it as predictor but do not impute it
+    fully_observed_vars <- c(
+      "Y",
+      "X4", "X5", "X9", "X10",
+      "X14", "X15", "X19", "X20"
+    )
+
+    for (col in fully_observed_vars) {
+      if (col %in% rownames(pred_matrix)) {
+        pred_matrix[col, ] <- 0 # Complete variables not being predicted
+      }
+    }
+
+    method_vec <- rep("pmm", ncol(d_sub))
+    names(method_vec) <- names(d_sub)
+
+    # Turn off imputation for variables that are fully observed or excluded
+    cols_no_impute <- c(cols_to_exclude, "Z", fully_observed_vars)
+    for (col in cols_no_impute) {
+      if (col %in% names(method_vec)) {
+        method_vec[col] <- ""
+      }
+    }
+
+    mice(
+      d_sub,
+      m = m,
+      method = method_vec,
+      predictorMatrix = pred_matrix,
+      seed = sub_seed,
+      printFlag = FALSE
+    )
+  }
+
+  imp_z0 <- split_imputation(d_miss_z0, seed)
+  imp_z1 <- split_imputation(d_miss_z1, seed + 1000)
+
+  imputed_list <- list()
+    for (i in 1:m) {
+    # Explicitly call mice::complete
+      comp_z0 <- mice::complete(imp_z0, i)
+      comp_z1 <- mice::complete(imp_z1, i)
+
+      comp_all <- rbind(comp_z0, comp_z1)
+      comp_all <- comp_all[order(comp_all$subid), ] # Fix row order
+      imputed_list[[i]] <- comp_all
+    }
+
+  list(imp = "Split Imputation PMM", imputed_list = imputed_list)
+}
+
+## Data generation + ampute
+popGenerate <- function(cond, subSeed, N = 1000000) {
+  n <- as.integer(cond[["n"]])
+  rho <- as.numeric(cond[["rho"]])
+  vint <- as.integer(cond[["vint"]])
+  MissPro <- as.numeric(cond[["MissPro"]])
+  R2 <- as.numeric(cond[["R2"]])
+
+  set.seed(subSeed)
+  k <- 20
+  var_names <- paste0("X", 1:k)
+
+  sigmaX <- (1 - rho) * diag(k) + rho
+  X <- mvrnorm(N, mu = rep(0, k), Sigma = sigmaX)
+
+  for (i in c(1:5, 11:15)) X[, i] <- as.integer(X[, i] > 0.5)
+  
+  Z <- rbinom(N, 1, 0.5)
+  dat <- data.frame(Z = Z, X)
+  names(dat)[2:(k+1)] <- var_names
+
+  for (v in var_names) dat[[paste0("int_", v)]] <- dat[[v]] * dat$Z
+
+  if (vint == 0) {
+    set.seed(1234567)
+    pxt <- runif(10, .1, .5)
+    pxn <- rep(0, 10)
+    pxint <- rep(0, 20)
+    pz <- 0.4
+  } else { # 5 intearctions
+    set.seed(1234567)
+    pxt <- runif(10, .1, .5)
+    pxn <- rep(0, 10)
+    pxint <- rep(0, 20)
+    pxint[c(1,6,2,7,8)] <- pxt[c(1,6,2,7,8)]
+    pz <- 0.4
+  }
+
+  # Z + Xs + X_ints
+  model_term <- pz * dat[, "Z"] + as.matrix(dat[, paste0("X", 1:20)]) %*% c(pxt, pxn) + as.matrix(dat[, paste0("int_", var_names)]) %*% pxint
+  sigma2 <- (var(model_term) * (1 - R2)) / R2
+
+  set.seed(123456789)
+  Y <- model_term + rnorm(N, 0, sqrt(sigma2))
+  dat <- data.frame(dat[, c("Z", paste0("X", 1:20))], Y = as.numeric(Y))
+  attr(dat, "sigma2_true") <- sigma2
+
+  d_amputeComp_1 <- dat[, paste0("X", 1:10)]
+  d_amputeComp_2 <- dat[, paste0("X", 11:20)]
+
+  pattern1 <- combinations(6, 1, v = c(1, 2, 3, 6, 7, 8))
+  pattern2 <- combinations(6, 2, v = c(1, 2, 3, 6, 7, 8))
+  pattern3 <- combinations(6, 3, v = c(1, 2, 3, 6, 7, 8))
+  pattern4 <- combinations(6, 4, v = c(1, 2, 3, 6, 7, 8))
+  pattern5 <- combinations(6, 5, v = c(1, 2, 3, 6, 7, 8))
+  pattern6 <- combinations(6, 6, v = c(1, 2, 3, 6, 7, 8))
+
+  makepatternfun <- function(pat, ncolumn) {
+    patMatrix <- matrix(1, nrow = nrow(pat), ncol = ncolumn)
+    for (i in 1:nrow(pat)) patMatrix[i, pat[i, ]] <- 0
+    patMatrix
+  }
+
+  patMatrix <- rbind(
+    makepatternfun(pattern1, 10), makepatternfun(pattern2, 10),
+    makepatternfun(pattern3, 10), makepatternfun(pattern4, 10),
+    makepatternfun(pattern5, 10), makepatternfun(pattern6, 10)
+  )
+
+  myWeights <- patMatrix; myWeights[,] <- 0
+  myWeights[rowSums(patMatrix[, c(1:3, 6:8)] == 0) > 0, c(4, 5, 9, 10)] <- 1
+
+  ampMiss_1 <- ampute(d_amputeComp_1, prop = MissPro * 2, patterns = patMatrix, mech = "MAR", weights = myWeights)
+  ampMiss_2 <- ampute(d_amputeComp_2, prop = MissPro * 2, patterns = patMatrix, mech = "MAR", weights = myWeights)
+
+  dat <- dplyr::bind_cols(dat %>% dplyr::select(Z, Y), ampMiss_1$amp %>% dplyr::select(paste0("X", 1:10)), ampMiss_2$amp %>% dplyr::select(paste0("X", 11:20)))
+  dat <- dat %>% dplyr::select(dplyr::all_of(c("Z", paste0("X", 1:20), "Y")))
+
+  attr(dat, "n") <- n
+  attr(dat, "rho") <- rho
+  attr(dat, "vint") <- vint
+  attr(dat, "MissPro") <- MissPro
+  attr(dat, "R2") <- R2
+
+  dat
+}
+
+n <- c(2000, 1000, 500)
+rho <- c(0.1, 0.3)
+vint <- 5
+MissPro <- c(0.2, 0.4)
+R2_vec <- c(0.4, 0.6)
+conds <- expand.grid(n = n, rho = rho, vint = vint, MissPro = MissPro, R2 = R2_vec)
+conds <- conds[20,]
+
+save_dir_rds <- "/Users/Jun/Desktop/PCT/AllCon"
+dir.create(save_dir_rds, recursive = TRUE, showWarnings = FALSE)
+
+repNum <- 1000
+m_imputations <- 50
+
+# Setup parallel processing
+n_cores <- 9
+in_rstudio <- nzchar(Sys.getenv("RSTUDIO"))
+if (!in_rstudio && .Platform$OS.type == "unix") {
+  plan(multicore, workers = n_cores)
+} else {
+  plan(multisession, workers = n_cores)
+}
+
+# Helper to compute fi
+compute_fi <- function(dat) {
+  missing_x_count <- rowSums(is.na(dat[, paste0("X", 1:20)]))
+  observed_x_count <- 20 - missing_x_count
+  total_observed <- observed_x_count + 1 # +Z
+  fi_vec <- total_observed / 21
+  names(fi_vec) <- as.character(dat$subid)
+  return(fi_vec)
+}
+
+# Core wrapper for parallel loop
+process_sample_parallel <- function(i, dat.pop, n_now, sigma2_true, c) {
+  set.seed(20251008 + i - 1)
+
+  ind.sample <- sample.int(nrow(dat.pop), n_now)
+  dat.sample <- dat.pop[ind.sample, ]
+
+  # =======================================================================
+  # NEW: Stratified 50/50 split on Z before imputation
+  # =======================================================================
+  idx_z0 <- which(dat.sample$Z == 0)
+  idx_z1 <- which(dat.sample$Z == 1)
+  
+  set.seed(30000 + i + 100 * c)
+  # Sample half of the Control group and half of the Treatment group
+  select_idx_z0 <- sample(idx_z0, floor(length(idx_z0) / 2))
+  select_idx_z1 <- sample(idx_z1, floor(length(idx_z1) / 2))
+  
+  # Combine to form the selection set indices
+  split_idx <- c(select_idx_z0, select_idx_z1)
+
+  dat.select <- dat.sample[split_idx, ]
+  dat.infer  <- dat.sample[-split_idx, ]
+  # =======================================================================
+
+  # =======================================================================
+  # EXACT MAP CALCULATION (Before MICE Imputation)
+  # =======================================================================
+  m_j_main <- colMeans(is.na(dat.select[, paste0("X", 1:20)]))
+
+  map_main <- pmax(1 - m_j_main, 0.1)
+  names(map_main) <- paste0("X", 1:20)
+
+  map_int <- map_main
+  names(map_int) <- paste0("Z_X", 1:20)
+
+  map_weights <- c(Z = 1.0, map_main, map_int)
+  pred_vars <- c("Z", paste0("X", 1:20), paste0("Z_X", 1:20))
+  map_weights <- map_weights[pred_vars]
+  # =======================================================================
+
+  # Compute fi for both halves
+  fi_select <- compute_fi(dat.select)
+  fi_infer  <- compute_fi(dat.infer)
+
+  # independently impute both halves
+  tmp_select <- imputation(d_miss = dat.select, m = m_imputations, seed = 123 + i)
+  tmp_infer  <- imputation(d_miss = dat.infer,  m = m_imputations, seed = 456 + i)
+
+  list(
+    imp_select  = tmp_select$imputed_list,
+    fi_select   = fi_select,
+    map_weights = map_weights,
+    imp_infer   = tmp_infer$imputed_list,
+    fi_infer    = fi_infer
+  )
+}
+
+for (c in seq_len(nrow(conds))) {
+  cond_now    <- conds[c, ]
+  n_now       <- as.integer(cond_now[["n"]])
+
+  message("\n=== Running condition ", c, " of ", nrow(conds), " ===")
+
+  dat.pop <- popGenerate(cond = cond_now, subSeed = 12345678, N = 1000000)
+
+  # Assign population row id before sampling
+  dat.pop$subid <- seq_len(nrow(dat.pop))
+  dat.pop <- dat.pop %>% dplyr::relocate(subid, .before = 1)
+  sigma2_true <- attr(dat.pop, "sigma2_true")
+
+  message("Initiating Parallel Processing for ", repNum, " samples...")
+
+  # Execute parallel MI
+  results <- future_lapply(seq_len(repNum), function(i) {
+    process_sample_parallel(i, dat.pop, n_now, sigma2_true, c)
+  }, future.seed = TRUE, future.scheduling = 1)
+
+  # Unpack the returned lists into distinct sets
+  imp_select_list  <- lapply(results, `[[`, "imp_select")
+  fi_select_list   <- lapply(results, `[[`, "fi_select")
+  map_weights_list <- lapply(results, `[[`, "map_weights")
+
+  imp_infer_list <- lapply(results, `[[`, "imp_infer")
+  fi_infer_list  <- lapply(results, `[[`, "fi_infer")
+
+  # Save the SELECTION Data, fi, and MAP weights
+  saveRDS(imp_select_list,  sprintf("%s/cond%02d_select_imputed.rds", save_dir_rds, c))
+  saveRDS(fi_select_list,   sprintf("%s/cond%02d_select_fi.rds", save_dir_rds, c))
+  saveRDS(map_weights_list, sprintf("%s/cond%02d_select_map.rds", save_dir_rds, c))
+
+  # Save the INFERENCE Data & fi
+  saveRDS(imp_infer_list, sprintf("%s/cond%02d_infer_imputed.rds", save_dir_rds, c))
+  saveRDS(fi_infer_list,  sprintf("%s/cond%02d_infer_fi.rds", save_dir_rds, c))
+
+  message("Saved Selection, MAP weights, and Inference Datasets separately.")
+}
+
+plan(sequential)
+print(Sys.time() - t0)
+```
+
+# LASSO + aLASSO
+
+```{r}
+library(tidyverse)
+library(glmnet)
+
+cont_cols   <- c("X6","X7","X8","X9","X10","X16","X17","X18","X19","X20")
+binary_cols <- c("Z","X1","X2","X3","X4","X5","X11","X12","X13","X14","X15")
+outcome_var <- "Y"
+
+X_vars    <- paste0("X", 1:20)
+int_vars  <- paste0("Z_", X_vars)
+pred_vars <- c("Z", X_vars, int_vars)
+
+true_main_active <- c("Z", paste0("X", 1:10))
+all_possible_main <- c("Z", X_vars)
+
+true_int_active <- paste0("Z_X", c(1, 2, 6, 7, 8))
+all_possible_int <- int_vars
+
+base_dir     <- "/Users/Jun/Desktop/PCT/WesterB"
+results_root <- "/Users/Jun/Desktop/PCT/WesterB/results"
+
+cond_vec <- 1:24
+K <- Inf
+
+calc_metrics <- function(selected, true_active, all_possible) {
+  TP <- sum(selected %in% true_active)
+  FP <- length(selected) - TP
+  FN <- length(true_active) - TP
+  TN <- length(all_possible) - length(true_active) - FP
+  
+  precision <- if((TP + FP) == 0) 0 else TP / (TP + FP)
+  recall    <- if((TP + FN) == 0) 0 else TP / (TP + FN)
+  type1_fpr <- if((FP + TN) == 0) 0 else FP / (FP + TN)
+  f1        <- if((precision + recall) == 0) 0 else 2 * precision * recall / (precision + recall)
+  
+  c(TP=TP, TN=TN, FP=FP, FN=FN, Precision=precision, Recall=recall, Type1=type1_fpr, F1=f1)
+}
+
+# Extracts components, calculates metrics, and formats into the 31-column dataframe
+format_metrics_from_glmnet <- function(sel, sample_id) {
+  # Separate pure main effects and interactions
+  pure_main <- sel[!grepl("_", sel)]
+  selected_int <- sel[grepl("_", sel)]
+  
+  # Inherit main components from selected interactions
+  int_main_components <- character(0)
+  if (length(selected_int) > 0) {
+    int_main_components <- unique(unlist(strsplit(selected_int, "_")))
+  }
+  
+  selected_main <- unique(c(pure_main, int_main_components))
+  
+  # Calculate Metrics
+  m_main <- calc_metrics(selected_main, true_main_active, all_possible_main)
+  m_int  <- calc_metrics(selected_int, true_int_active, all_possible_int)
+  m_all  <- calc_metrics(c(selected_main, selected_int), 
+                         c(true_main_active, true_int_active), 
+                         c(all_possible_main, all_possible_int))
+  
+  # Return formatted data.frame
+  data.frame(
+    sample_id = sample_id,
+    
+    n_main = length(selected_main),
+    vars_main = paste(selected_main, collapse = "; "),
+    TP_main = m_main["TP"], TN_main = m_main["TN"], FP_main = m_main["FP"], FN_main = m_main["FN"],
+    Precision_main = m_main["Precision"], Recall_main = m_main["Recall"], Type1_main = m_main["Type1"], F1_main = m_main["F1"],
+    
+    n_int = length(selected_int),
+    vars_int = paste(selected_int, collapse = "; "),
+    TP_int = m_int["TP"], TN_int = m_int["TN"], FP_int = m_int["FP"], FN_int = m_int["FN"],
+    Precision_int = m_int["Precision"], Recall_int = m_int["Recall"], Type1_int = m_int["Type1"], F1_int = m_int["F1"],
+    
+    n_all = length(selected_main) + length(selected_int),
+    vars_all = paste(c(selected_main, selected_int), collapse = "; "),
+    TP_all = m_all["TP"], TN_all = m_all["TN"], FP_all = m_all["FP"], FN_all = m_all["FN"],
+    Precision_all = m_all["Precision"], Recall_all = m_all["Recall"], Type1_all = m_all["Type1"], F1_all = m_all["F1"],
+    
+    row.names = NULL
+  )
+}
+
+prep_numeric <- function(df, binary_cols, cont_cols, outcome_var) {
+  if (outcome_var %in% names(df)) {
+    df <- df %>% mutate(!!outcome_var := as.numeric(.data[[outcome_var]]))
+  }
+  
+  b_exist <- intersect(binary_cols, names(df))
+  c_exist <- intersect(cont_cols,   names(df))
+  
+  df %>%
+    mutate(across(all_of(b_exist), ~ as.numeric(as.character(.x)))) %>%
+    mutate(across(all_of(c_exist), ~ as.numeric(.x)))
+}
+
+stack_imputations_with_fi <- function(imputed_list,
+                                      fi_vec,
+                                      binary_cols,
+                                      cont_cols,
+                                      outcome_var,
+                                      pred_vars) {
+  D <- length(imputed_list)
+  
+  purrr::map_dfr(seq_along(imputed_list), function(m) {
+    df <- imputed_list[[m]]
+    df_num <- prep_numeric(df, binary_cols, cont_cols, outcome_var)
+    
+    for (xv in paste0("X", 1:20)) {
+      int_name <- paste0("Z_", xv)
+      df_num[[int_name]] <- df_num[["Z"]] * df_num[[xv]]
+    }
+    
+    n <- nrow(df_num)
+    if (length(fi_vec) != n) {
+      stop("fi_vec length (", length(fi_vec), ") != nrow(df) (", n, ") at imputation ", m)
+    }
+    
+    if ("subid" %in% names(df_num)) {
+      subid_col <- df_num$subid
+    } else {
+      subid_col <- 1:n
+    }
+    
+    out <- df_num[, c(outcome_var, pred_vars), drop = FALSE]
+    out$subid <- subid_col  
+    out$fi    <- as.numeric(fi_vec)
+    out$.imp  <- m
+    out
+  })
+}
+
+imputed_path_for_cond <- function(base_dir, cond_id) {
+  file.path(base_dir, sprintf("cond%02d_select_imputed.rds", cond_id))
+}
+
+fi_path_for_cond <- function(base_dir, cond_id) {
+  file.path(base_dir, sprintf("cond%02d_select_fi.rds", cond_id))
+}
+
+fit_stacked_lasso_one_sample <- function(imputed_list, fi_vec, sample_id,
+                                         binary_cols, cont_cols, outcome_var,
+                                         pred_vars, nfolds = 10, seed = 123) {
+  D <- length(imputed_list)
+  stacked <- stack_imputations_with_fi(imputed_list, fi_vec, binary_cols, cont_cols, outcome_var, pred_vars)
+  
+  y <- stacked[[outcome_var]]
+  x <- model.matrix(as.formula(paste("~", paste(pred_vars, collapse = " + "), "- 1")), data = stacked)
+  w <- stacked$fi / D 
+  
+  subid_vec <- stacked$subid
+  unique_subs <- unique(subid_vec)
+  n_subs <- length(unique_subs)
+  
+  set.seed(seed)
+  nfolds_use <- min(nfolds, n_subs)
+  sub_folds <- sample(rep(seq_len(nfolds_use), length.out = n_subs))
+  names(sub_folds) <- as.character(unique_subs)
+  foldid_vec <- sub_folds[as.character(subid_vec)]
+  
+  set.seed(seed)
+  cvfit <- cv.glmnet(x = x, y = y, alpha = 1, family = "gaussian", weights = w, foldid = foldid_vec) 
+  
+  beta_hat <- coef(cvfit, s = "lambda.1se")
+  sel <- rownames(beta_hat)[beta_hat[, 1] != 0] |> setdiff("(Intercept)")
+  
+  format_metrics_from_glmnet(sel, sample_id)
+}
+
+fit_stacked_salasso_one_sample <- function(imputed_list, fi_vec, sample_id,
+                                           binary_cols, cont_cols, outcome_var,
+                                           pred_vars, nfolds_init = 5, nfolds_adapt = 5,
+                                           alpha_init = 0.5, seed = 123) {
+  D <- length(imputed_list)
+  stacked <- stack_imputations_with_fi(imputed_list, fi_vec, binary_cols, cont_cols, outcome_var, pred_vars)
+  
+  y <- stacked[[outcome_var]]
+  x <- model.matrix(as.formula(paste("~", paste(pred_vars, collapse = " + "), "- 1")), data = stacked)
+  w <- stacked$fi / D
+  
+  subid_vec <- stacked$subid
+  unique_subs <- unique(subid_vec)
+  n_subs <- length(unique_subs)
+  
+  set.seed(seed)
+  nfolds_init_use <- min(nfolds_init, n_subs); if(nfolds_init_use < 3) nfolds_init_use <- 3
+  sub_folds_init <- sample(rep(seq_len(nfolds_init_use), length.out = n_subs))
+  foldid_init <- setNames(sub_folds_init, as.character(unique_subs))[as.character(subid_vec)]
+  
+  set.seed(seed + 1)
+  nfolds_adapt_use <- min(nfolds_adapt, n_subs); if(nfolds_adapt_use < 3) nfolds_adapt_use <- 3
+  sub_folds_adapt <- sample(rep(seq_len(nfolds_adapt_use), length.out = n_subs))
+  foldid_adapt <- setNames(sub_folds_adapt, as.character(unique_subs))[as.character(subid_vec)]
+  
+  set.seed(seed)
+  cv_init <- cv.glmnet(x = x, y = y, alpha = alpha_init, family = "gaussian", weights = w, foldid = foldid_init)
+  
+  beta_init <- as.numeric(coef(cv_init, s = "lambda.min"))[-1]
+  
+  nD <- nrow(x)
+  p  <- ncol(x)
+  v      <- log(p) / log(nD)
+  gamma <- ceiling(2 * v / (1 - v)) + 1
+  a_j   <- (abs(beta_init) + 1 / nD)^(-gamma)
+  if (all(abs(beta_init) < 1e-8)) a_j <- rep(1, length(beta_init))
+  
+  set.seed(seed + 1)
+  cv_adapt <- cv.glmnet(x = x, y = y, alpha = 1, family = "gaussian", 
+                        weights = w, foldid = foldid_adapt, penalty.factor = a_j)
+  
+  beta_hat <- coef(cv_adapt, s = "lambda.1se")
+  sel <- rownames(beta_hat)[beta_hat[, 1] != 0] |> setdiff("(Intercept)")
+  
+  format_metrics_from_glmnet(sel, sample_id)
+}
+
+for (cond_id in cond_vec) {
+  cat("\n==================================================\n")
+  cat("Condition:", cond_id, "\n")
+  cat("==================================================\n")
+  
+  imp_path <- imputed_path_for_cond(base_dir, cond_id)
+  fi_path  <- fi_path_for_cond(base_dir, cond_id)
+  
+  cat("Reading imputed:", imp_path, "\n")
+  imputed_list_list <- readRDS(imp_path)
+  
+  cat("Reading fi:", fi_path, "\n")
+  fi_list <- readRDS(fi_path)
+  
+  if (is.finite(K)) {
+    imputed_list_list <- imputed_list_list[seq_len(min(K, length(imputed_list_list)))]
+    fi_list           <- fi_list[seq_len(min(K, length(fi_list)))]
+  }
+  
+  stopifnot(length(imputed_list_list) == length(fi_list))
+  
+  cat("\nStacked LASSO\n")
+  res_lasso <- purrr::map_dfr(seq_along(imputed_list_list), function(s) {
+    cat("  Sample", s, "\n")
+    fit_stacked_lasso_one_sample(
+      imputed_list = imputed_list_list[[s]],
+      fi_vec       = fi_list[[s]],
+      sample_id    = s,
+      binary_cols  = binary_cols,
+      cont_cols    = cont_cols,
+      outcome_var  = outcome_var,
+      pred_vars    = pred_vars,
+      nfolds       = 10,
+      seed         = 1000 + s
+    )
+  })
+  
+  cat("\nSaLASSO\n")
+  res_salasso <- purrr::map_dfr(seq_along(imputed_list_list), function(s) {
+    cat("  Sample", s, "\n")
+    fit_stacked_salasso_one_sample(
+      imputed_list  = imputed_list_list[[s]],
+      fi_vec        = fi_list[[s]],
+      sample_id     = s,
+      binary_cols   = binary_cols,
+      cont_cols     = cont_cols,
+      outcome_var   = outcome_var,
+      pred_vars     = pred_vars,
+      nfolds_init   = 5,
+      nfolds_adapt  = 5,
+      alpha_init    = 0.5,
+      seed          = 4000 + s
+    )
+  })
+  
+  out_dir <- file.path(results_root, sprintf("cond%02d", cond_id))
+  if (!dir.exists(out_dir)) dir.create(out_dir, recursive = TRUE)
+  
+  write.csv(res_lasso, file.path(out_dir, "SLASSO_int.csv"), row.names = FALSE)
+  write.csv(res_salasso, file.path(out_dir, "SaLASSO_int.csv"), row.names = FALSE)
+  
+  cat("\nSaved CSVs for condition", cond_id, "to", out_dir, "\n")
+}
+```
+
+# PS1
+Following Du et al. (2021)
+```{r}
+# Adaptive
+# fi/D
+# subject-level CV
+# radius
+# mse
+
+library(MASS)
+library(BB)
+library(Matrix)
+library(tidyverse)
+library(future.apply)
+library(glmnet)
+
+Sys.setenv(
+  OMP_NUM_THREADS        = "1",
+  MKL_NUM_THREADS        = "1",
+  OPENBLAS_NUM_THREADS   = "1",
+  VECLIB_MAXIMUM_THREADS = "1"
+)
+options(future.globals.maxSize = 8 * 1024^3)
+
+# -------------------------------------------------------------------------
+# Helper Functions (Unchanged)
+# -------------------------------------------------------------------------
+project_l1 <- function(v, radius) {
+  u <- abs(v)
+  if (sum(u) <= radius) return(v)
+  u_sorted <- sort(u, decreasing = TRUE)
+  cssv <- cumsum(u_sorted)
+  rho <- max(which(u_sorted - (cssv - radius) / (1:length(u)) > 0))
+  theta <- (cssv[rho] - radius) / rho
+  w <- pmax(abs(v) - theta, 0)
+  sign(v) * w
+}
+
+build_sufficient_stats <- function(X_mat, Z_vec, Y_vec, weights) {
+  M <- cbind(1, Z_vec, X_mat, X_mat * Z_vec)
+  Mw <- M * weights
+  list(
+    H   = crossprod(M, Mw),             
+    c   = as.numeric(crossprod(Mw, Y_vec)), 
+    yTy = sum(weights * Y_vec^2)        
+  )
+}
+
+ps1_objective_fast <- function(par, stats, p, c_vec) {
+  beta_X <- par[3:(2 + p)]
+  zeta   <- par[(3 + p):(2 + 2 * p)]
+  theta <- c(par[1:2], beta_X, c_vec * beta_X * zeta)
+  0.5 * (sum(theta * (stats$H %*% theta)) - 2 * sum(theta * stats$c) + stats$yTy)
+}
+
+ps1_gradient_fast <- function(par, stats, p, c_vec) {
+  beta_X <- par[3:(2 + p)]
+  zeta   <- par[(3 + p):(2 + 2 * p)]
+  theta <- c(par[1:2], beta_X, c_vec * beta_X * zeta)
+  g_theta <- as.numeric(stats$H %*% theta - stats$c)
+  g_int    <- g_theta[1]
+  g_trt    <- g_theta[2]
+  g_beta_X <- g_theta[3:(2 + p)] + g_theta[(3 + p):(2 + 2 * p)] * (c_vec * zeta)
+  g_zeta   <- g_theta[(3 + p):(2 + 2 * p)] * (c_vec * beta_X)
+  c(g_int, g_trt, g_beta_X, g_zeta)
+}
+
+get_prediction <- function(par, X_mat, Z_vec, p, c_vec) {
+  intercept <- par[1]
+  beta_Trt  <- par[2]
+  beta_X    <- par[3:(2 + p)]
+  zeta      <- par[(3 + p):(2 + 2 * p)]
+  main_X     <- as.vector(X_mat %*% beta_X)
+  gamma_vec  <- c_vec * beta_X * zeta
+  inter_term <- Z_vec * as.vector(X_mat %*% gamma_vec)
+  intercept + (beta_Trt * Z_vec) + main_X + inter_term
+}
+
+ps1_project <- function(par, radius, p) {
+  c(par[1], project_l1(par[-1], radius))
+}
+
+scale_train_test_mat <- function(X_train, X_test) {
+  mu <- colMeans(X_train)
+  sdv <- apply(X_train, 2, sd)
+  sdv[is.na(sdv) | sdv == 0] <- 1
+  X_train_sc <- sweep(sweep(X_train, 2, mu, "-"), 2, sdv, "/")
+  X_test_sc  <- sweep(sweep(X_test,  2, mu, "-"), 2, sdv, "/")
+  list(train = X_train_sc, test = X_test_sc, mu = mu, sd = sdv)
+}
+
+scale_train_test_vec <- function(z_train, z_test) {
+  mu <- mean(z_train)
+  sdv <- sd(z_train)
+  if (is.na(sdv) || sdv == 0) sdv <- 1
+  list(train = (z_train - mu) / sdv, test  = (z_test  - mu) / sdv, mu = mu, sd = sdv)
+}
+
+prepare_ps1_data <- function(imputed_list, fi_vec, outcome_var = "Y") {
+  D <- length(imputed_list)
+  X_cols <- paste0("X", 1:20)
+  
+  stack_list <- lapply(imputed_list, function(df) {
+    list(Y = df[[outcome_var]], Z = df$Z, X = as.matrix(df[, X_cols]))
+  })
+  
+  Y_vec <- unlist(lapply(stack_list, `[[`, "Y"))
+  Z_vec <- unlist(lapply(stack_list, `[[`, "Z"))
+  X_mat <- do.call(rbind, lapply(stack_list, `[[`, "X"))
+  
+  weights_vec <- rep(as.numeric(fi_vec), times = D) / D
+  
+  list(
+    Y = as.numeric(Y_vec), Z_raw = as.numeric(Z_vec), X_raw = X_mat,
+    weights = weights_vec, p = 20, X_names = X_cols, D_imp = D, N_subj = length(fi_vec)
+  )
+}
+
+fit_ps1_stacked_fast <- function(stats, p, radius, c_vec, initial_par = NULL, mean_y = 0, X_names = NULL, ftol = 1e-6) {
+  num_params <- 2 + 2 * p
+  if (is.null(initial_par)) initial_par <- c(mean_y, rep(0, num_params - 1))
+  
+  spg_control <- list(maxit = 4000, trace = FALSE, ftol = ftol, checkGrad = FALSE, M = 20)
+  
+  run_spg <- function(start_p) {
+    withCallingHandlers(
+      try(
+        BB::spg(
+          par = start_p, fn = function(pp) ps1_objective_fast(pp, stats, p, c_vec),
+          gr = function(pp) ps1_gradient_fast(pp, stats, p, c_vec),
+          project = function(pp) ps1_project(pp, radius, p), control = spg_control
+        ), silent = TRUE
+      ),
+      warning = function(w) {
+        if (grepl("Unsuccessful convergence", w$message) || 
+            grepl("convergence tolerance satisified at intial", w$message)) {
+          invokeRestart("muffleWarning")
+        }
+      }
+    )
+  }
+  
+  opt <- run_spg(initial_par)
+  if (inherits(opt, "try-error") || is.null(opt$convergence) || opt$convergence != 0) {
+    opt <- run_spg(c(mean_y, rep(0, num_params - 1)))
+  }
+  
+  beta_X <- setNames(opt$par[3:(2 + p)], X_names)
+  zeta   <- opt$par[(3 + p):(2 + 2 * p)]
+  gamma  <- setNames(c_vec * beta_X * zeta, paste0("Z_X", 1:p))
+  
+  list(beta_X = beta_X, gamma = gamma, opt = opt)
+}
+
+tune_radius_one_sample <- function(data, c_vec, n_radii = 20, nfolds = 5, seed = NULL, theta_init_ref = NULL) {
+  if (!is.null(seed)) set.seed(seed)
+  n_subj <- data$N_subj
+  D_imp  <- data$D_imp
+  
+  subject_folds <- sample(rep(seq_len(nfolds), length.out = n_subj))
+  
+  X_full_sc <- scale_train_test_mat(data$X_raw, data$X_raw)$train
+  Z_full_sc <- scale_train_test_vec(data$Z_raw, data$Z_raw)$train
+  full_stats <- build_sufficient_stats(X_full_sc, Z_full_sc, data$Y, data$weights)
+  
+  if (is.null(theta_init_ref)) {
+    base_lambda <- mean(diag(full_stats$H)) * 0.1
+    H_reg <- full_stats$H + diag(base_lambda, nrow(full_stats$H))
+    theta_init_ref <- as.numeric(solve(H_reg, full_stats$c))
+  }
+  
+  max_radius <- sum(abs(theta_init_ref[-1])) 
+  
+  radii <- seq(0.001 * max_radius, max_radius, length.out = n_radii)
+  
+  fold_errs_list <- lapply(seq_len(nfolds), function(f) {
+    test_subj_ids <- which(subject_folds == f)
+    test_idx <- unlist(lapply(test_subj_ids, function(sid) seq(sid, by = n_subj, length.out = D_imp)))
+    train_idx <- setdiff(seq_along(data$Y), test_idx)
+    
+    Xsc <- scale_train_test_mat(data$X_raw[train_idx, , drop = FALSE], 
+                                data$X_raw[test_idx,  , drop = FALSE])
+    Zsc <- scale_train_test_vec(data$Z_raw[train_idx], data$Z_raw[test_idx])
+    
+    train_stats <- build_sufficient_stats(Xsc$train, Zsc$train, data$Y[train_idx], data$weights[train_idx])
+    mean_y_train <- mean(data$Y[train_idx])
+    
+    test_data <- list(Y = data$Y[test_idx], Z = Zsc$test, X = Xsc$test, p = data$p)
+    test_weights <- data$weights[test_idx]
+    
+    n_test_sub <- length(test_subj_ids)
+    Y_mat <- matrix(test_data$Y, nrow = D_imp, ncol = n_test_sub)
+    Y_unique <- Y_mat[1, ] 
+    W_mat <- matrix(test_weights, nrow = D_imp, ncol = n_test_sub)
+    W_unique <- W_mat[1, ] * D_imp 
+    
+    fold_errs <- numeric(length(radii))
+    p_curr <- NULL
+    
+    for (l in seq_along(radii)) {
+      fit <- fit_ps1_stacked_fast(train_stats, data$p, radii[l], c_vec = c_vec, 
+                                  initial_par = p_curr, mean_y = mean_y_train, 
+                                  X_names = data$X_names, ftol = 1e-3)
+      p_curr <- fit$opt$par
+      preds <- get_prediction(fit$opt$par, test_data$X, test_data$Z, test_data$p, c_vec)
+      
+      preds_mat <- matrix(preds, nrow = D_imp, ncol = n_test_sub)
+      preds_avg <- colMeans(preds_mat)
+      
+      weighted_mse <- sum(W_unique * (Y_unique - preds_avg)^2) / sum(W_unique)
+      fold_errs[l] <- weighted_mse
+    }
+    fold_errs
+  })
+  
+  errs_mat <- do.call(cbind, fold_errs_list)
+  cvm  <- rowMeans(errs_mat)
+  cvsd <- apply(errs_mat, 1, sd)
+  
+  i_min <- which.min(cvm)
+  cvse <- cvsd / sqrt(nfolds)
+  thresh <- cvm[i_min] + cvse[i_min]
+  
+  i_1se <- min(which(cvm <= thresh)) 
+  
+  list(radius_min = radii[i_min], radius_1se = radii[i_1se], radii = radii, cvm = cvm, cvsd = cvsd)
+}
+
+eval_metrics <- function(sel_vars, true_vars, all_vars, suffix) {
+  n <- length(sel_vars)
+  vars_str <- paste(sel_vars, collapse = "; ")
+  if (vars_str == "") vars_str <- NA_character_
+  
+  TP <- sum(sel_vars %in% true_vars)
+  FP <- sum(!(sel_vars %in% true_vars))
+  FN <- sum(!(true_vars %in% sel_vars))
+  TN <- sum(!(all_vars %in% union(true_vars, sel_vars)))
+  
+  Precision <- ifelse(TP + FP == 0, NA_real_, TP / (TP + FP))
+  Recall    <- ifelse(TP + FN == 0, NA_real_, TP / (TP + FN))
+  F1        <- ifelse(is.na(Precision) | is.na(Recall) | (Precision + Recall) == 0, NA_real_, 2 * Precision * Recall / (Precision + Recall))
+  Type1     <- ifelse(FP + TN == 0, NA_real_, FP / (FP + TN))
+  
+  df <- tibble(
+    n = n,
+    vars = vars_str,
+    TP = TP,
+    TN = TN,
+    FP = FP,
+    FN = FN,
+    Precision = Precision,
+    Recall = Recall,
+    Type1 = Type1,
+    F1 = F1
+  )
+  
+  colnames(df) <- paste0(colnames(df), "_", suffix)
+  return(df)
+}
+
+append_csv <- function(df, path) {
+  if (!nrow(df)) return(invisible(NULL))
+  dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE)
+  write.table(df, file = path, sep = ",", row.names = FALSE, col.names = !file.exists(path), append = file.exists(path), quote = TRUE)
+}
+
+# -------------------------------------------------------------------------
+# Define Core Processing Logic Function
+# -------------------------------------------------------------------------
+process_one_sample <- function(imputed_list, fi_vec, i, weight_methods) {
+  
+  data_raw <- prepare_ps1_data(imputed_list, fi_vec, outcome_var = "Y")
+  X_full_sc <- scale_train_test_mat(data_raw$X_raw, data_raw$X_raw)$train
+  Z_full_sc <- scale_train_test_vec(data_raw$Z_raw, data_raw$Z_raw)$train
+  full_stats <- build_sufficient_stats(X_full_sc, Z_full_sc, data_raw$Y, data_raw$weights)
+  
+  stabilizer <- 1 / (data_raw$N_subj * data_raw$D_imp)
+  res_metrics <- list()
+  
+  # ---- GLMNET PREP ----
+  M_glmnet <- cbind(Z = Z_full_sc, X_full_sc, X_full_sc * Z_full_sc)
+  
+  subject_folds <- sample(rep(seq_len(nfolds_each), length.out = data_raw$N_subj))
+  foldid_glmnet <- rep(subject_folds, times = data_raw$D_imp)
+  
+  cv_ridge_ref <- cv.glmnet(x = M_glmnet, y = data_raw$Y, weights = data_raw$weights, 
+                            alpha = 0, standardize = FALSE, foldid = foldid_glmnet)
+  theta_ref <- as.numeric(coef(cv_ridge_ref, s = "lambda.min"))
+  
+  for (method_iter in weight_methods) {
+    if (method_iter == "non-adaptive") {
+      adaptive_c_vec <- rep(1, data_raw$p)
+    } 
+    
+    tune_adaptive <- tune_radius_one_sample(data_raw, adaptive_c_vec, n_radii_each, nfolds_each, 2000 + i, theta_init_ref = theta_ref)
+    radius_final <- if (use_1se_radius) tune_adaptive$radius_1se else tune_adaptive$radius_min
+    fit_final <- fit_ps1_stacked_fast(full_stats, data_raw$p, radius_final, adaptive_c_vec, mean_y = mean(data_raw$Y), X_names = data_raw$X_names, ftol = 1e-6)
+    
+    beta <- fit_final$beta_X; gamma <- fit_final$gamma; b_trt <- fit_final$opt$par[2]
+    sel_main <- names(beta)[abs(beta) > thr]; sel_int <- names(gamma)[abs(gamma) > thr]; sel_Z <- abs(b_trt) > thr
+    
+    sel_main_vars <- c(if (sel_Z) "Z" else character(0), sel_main)
+    sel_vars <- c(sel_main_vars, sel_int)
+    
+    metrics_main <- eval_metrics(sel_main_vars, true_vars_main, all_vars_main, "main")
+    metrics_int  <- eval_metrics(sel_int,       true_vars_int,  all_vars_int,  "int")
+    metrics_all  <- eval_metrics(sel_vars,      true_vars_all,  all_vars_all,  "all")
+    
+    res_metrics[[method_iter]] <- bind_cols(
+      tibble(sample_id = i),
+      metrics_main,
+      metrics_int,
+      metrics_all
+    )
+  }
+  
+  return(res_metrics)
+}
+
+base_dir <- "/Users/Jun/Desktop/PCT/AllConL"
+results_base_dir <- file.path(base_dir, "results")
+
+true_vars_main <- c("Z", paste0("X", 1:10))
+true_vars_int  <- c("Z_X1", "Z_X6", "Z_X2", "Z_X7", "Z_X8")
+true_vars_all  <- c(true_vars_main, true_vars_int)
+
+all_vars_main <- c("Z", paste0("X", 1:20))
+all_vars_int  <- paste0("Z_X", 1:20)
+all_vars_all  <- c(all_vars_main, all_vars_int)
+
+thr <- 1e-4
+use_1se_radius <- T   
+weight_methods <- c("non-adaptive")
+n_radii_each   <- 200 
+nfolds_each    <- 10
+chunk_size     <- 27
+n_cores        <- 9
+
+# Setup Parallel Framework Once
+in_rstudio <- nzchar(Sys.getenv("RSTUDIO"))
+if (!in_rstudio && .Platform$OS.type == "unix") {
+  plan(multicore, workers = n_cores)
+} else {
+  plan(multisession, workers = n_cores)
+}
+
+# Find all "select_imputed.rds" files in the base directory
+imputed_files <- list.files(path = base_dir, pattern = "^cond\\d+_select_imputed\\.rds$", full.names = TRUE)
+
+if (length(imputed_files) == 0) {
+  stop("No files matching 'condXX_select_imputed.rds' found in: ", base_dir)
+}
+
+for (rds_path in imputed_files) {
+  # Extract condition tag (e.g., "cond01")
+  cond_tag <- stringr::str_match(basename(rds_path), "(cond\\d+)")[,2]
+  
+  message("\n==================================================")
+  message("Starting Processing for: ", cond_tag)
+  message("==================================================")
+  
+  fi_path <- file.path(base_dir, paste0(cond_tag, "_select_fi.rds"))
+  if (!file.exists(fi_path)) {
+    warning("Missing fi file for ", cond_tag, " -> Skipping this condition.")
+    next
+  }
+  
+  # Load Data for current condition
+  imputed_list_list <- readRDS(rds_path)
+  fi_list <- readRDS(fi_path)
+  n_samples <- length(imputed_list_list)
+  
+  # Setup Output Directory
+  cond_res_dir <- file.path(results_base_dir, cond_tag)
+  dir.create(cond_res_dir, recursive = TRUE, showWarnings = FALSE)
+  
+  method_paths <- list(
+    "non-adaptive" = file.path(cond_res_dir, paste0(cond_tag, "_PS1_non-adaptive.csv"))
+  )
+  
+  # Clear old files if re-running
+  existing_files <- unlist(method_paths)[file.exists(unlist(method_paths))]
+  if (length(existing_files) > 0) file.remove(existing_files)
+  
+  message("Starting chunked processing for methods: ", paste(weight_methods, collapse=", "))
+  
+  for (start_idx in seq(1, n_samples, by = chunk_size)) {
+    end_idx <- min(start_idx + chunk_size - 1, n_samples)
+    idx <- start_idx:end_idx
+    message("  - Processing samples ", start_idx, " to ", end_idx, " ...")
+    
+    chunk_results <- future_mapply(
+      FUN = process_one_sample, 
+      imputed_list = imputed_list_list[idx], 
+      fi_vec = fi_list[idx], 
+      i = idx, 
+      MoreArgs = list(weight_methods = weight_methods), 
+      SIMPLIFY = FALSE, 
+      future.seed = TRUE, 
+      future.scheduling = Inf
+    )
+    
+    # Loop over the remaining method and append rows to the corresponding file
+    for (m in weight_methods) {
+      method_df <- bind_rows(lapply(chunk_results, `[[`, m))
+      append_csv(method_df, method_paths[[m]])
+    }
+    
+    # Clear processed chunk from memory
+    imputed_list_list[idx] <- rep(list(NULL), length(idx))
+    fi_list[idx] <- rep(list(NULL), length(idx))
+  }
+  
+  message("Finished Processing: ", cond_tag)
+  
+  # Force garbage collection between conditions
+  gc()
+}
+
+# Close Parallel Backend
+plan(sequential)
+```
+
+# glinternet
+
+```{r}
+library(adelie)
+library(future.apply)
+library(tidyverse)
+
+options(future.globals.maxSize = 8 * 1024^3)
+
+# --- Define Base Paths & Conditions ---
+base_dir <- "/Users/Jun/Desktop/PCT/WesterB"
+results_base <- file.path(base_dir, "results")
+
+# Specify which conditions to run (e.g., 1 to 10 for cond01 through cond10)
+conditions_to_run <- 1
+
+X_cols <- c("Z", paste0("X", 1:20))
+
+# adelie 'levels': 1 for continuous, 2 for binary (categorical)
+numLevels <- as.integer(sapply(X_cols, function(col) {
+  if (col %in% c("Z", paste0("X", 1:5), paste0("X", 11:15))) 2 else 1
+}))
+
+# Define Ground Truth based on vint = 5
+true_main_active <- c("Z", paste0("X", 1:10))
+all_possible_main <- X_cols
+
+make_int_name <- function(v1, v2) {
+  sorted <- sort(c(v1, v2))
+  paste(sorted[1], sorted[2], sep = ":")
+}
+
+true_int_active <- sapply(c(1, 2, 6, 7, 8), function(i) make_int_name("Z", paste0("X", i)))
+all_possible_int <- sapply(paste0("X", 1:20), function(x) make_int_name("Z", x))
+
+calc_metrics <- function(selected, true_active, all_possible) {
+  TP <- sum(selected %in% true_active)
+  FP <- length(selected) - TP
+  FN <- length(true_active) - TP
+  TN <- length(all_possible) - length(true_active) - FP
+
+  precision <- if((TP + FP) == 0) 0 else TP / (TP + FP)
+  recall    <- if((TP + FN) == 0) 0 else TP / (TP + FN)
+  type1_fpr <- if((FP + TN) == 0) 0 else FP / (FP + TN)
+  f1        <- if((precision + recall) == 0) 0 else 2 * precision * recall / (precision + recall)
+
+  c(TP=TP, TN=TN, FP=FP, FN=FN, Precision=precision, Recall=recall, Type1=type1_fpr, F1=f1)
+}
+
+process_stacked_selection <- function(imp_datasets, fi_vec, sample_index) {
+  D <- length(imp_datasets)
+  n <- nrow(imp_datasets[[1]])
+
+  stacked_data <- do.call(rbind, imp_datasets)
+  stacked_weights <- rep(fi_vec / D, times = D)
+
+  set.seed(999 + sample_index)
+  subject_folds <- sample(rep(1:10, length.out = n))
+  stacked_foldid <- rep(subject_folds, times = D)
+
+  X_stacked <- as.matrix(stacked_data[, X_cols])
+  Y_stacked <- as.numeric(stacked_data$Y)
+
+  cv_fit <- cv.glintnet(
+    X_stacked,
+    glm = glm.gaussian(y = Y_stacked, weights = stacked_weights),
+    levels = numLevels,
+    foldid = stacked_foldid,
+    intr_keys = 1
+  )
+
+  nonzero <- predict(cv_fit, type = "nonzero", lambda = "lambda.1se")[[1]]
+
+  pure_main <- if (length(nonzero$main) > 0) X_cols[nonzero$main] else character(0)
+
+  selected_int <- character(0)
+  int_main_components <- character(0)
+
+  if (length(nonzero$int) > 0) {
+    int_obj <- nonzero$int
+    if (is.null(dim(int_obj))) int_obj <- matrix(int_obj, ncol = 2, byrow = TRUE)
+
+    selected_int <- apply(int_obj, 1, function(row) make_int_name(X_cols[row[1]], X_cols[row[2]]))
+    int_main_components <- X_cols[as.vector(int_obj)]
+  }
+
+  selected_main <- unique(c(pure_main, int_main_components))
+
+  m_main <- calc_metrics(selected_main, true_main_active, all_possible_main)
+  m_int  <- calc_metrics(selected_int, true_int_active, all_possible_int)
+  m_all  <- calc_metrics(c(selected_main, selected_int),
+                         c(true_main_active, true_int_active),
+                         c(all_possible_main, all_possible_int))
+
+  data.frame(
+    sample_id = sample_index,
+
+    n_main = length(selected_main),
+    vars_main = paste(selected_main, collapse = "; "),
+    TP_main = m_main["TP"], TN_main = m_main["TN"], FP_main = m_main["FP"], FN_main = m_main["FN"],
+    Precision_main = m_main["Precision"], Recall_main = m_main["Recall"], Type1_main = m_main["Type1"], F1_main = m_main["F1"],
+
+    n_int = length(selected_int),
+    vars_int = paste(selected_int, collapse = "; "),
+    TP_int = m_int["TP"], TN_int = m_int["TN"], FP_int = m_int["FP"], FN_int = m_int["FN"],
+    Precision_int = m_int["Precision"], Recall_int = m_int["Recall"], Type1_int = m_int["Type1"], F1_int = m_int["F1"],
+
+    n_all = length(selected_main) + length(selected_int),
+    vars_all = paste(c(selected_main, selected_int), collapse = "; "),
+    TP_all = m_all["TP"], TN_all = m_all["TN"], FP_all = m_all["FP"], FN_all = m_all["FN"],
+    Precision_all = m_all["Precision"], Recall_all = m_all["Recall"], Type1_all = m_all["Type1"], F1_all = m_all["F1"],
+
+    row.names = NULL
+  )
+}
+
+# --- Parallel Processing Setup ---
+n_cores <- 9
+plan(multisession, workers = n_cores)
+
+total_samples_to_run <- 1000
+chunk_size <- 18
+sample_indices <- 1:total_samples_to_run
+chunks <- split(sample_indices, ceiling(seq_along(sample_indices) / chunk_size))
+
+total_t0 <- Sys.time()
+
+# --- Loop Over Conditions ---
+for (cond_id in conditions_to_run) {
+  cond_str <- sprintf("cond%02d", cond_id)
+  
+  message(sprintf("\n=================================================="))
+  message(sprintf("Starting Condition: %s", cond_str))
+  message(sprintf("=================================================="))
+  
+  # Define input paths
+  fi_path <- file.path(base_dir, sprintf("%s_select_fi.rds", cond_str))
+  d_path  <- file.path(base_dir, sprintf("%s_select_imputed.rds", cond_str))
+  
+  # Check if files exist to avoid crashing the loop
+  if (!file.exists(fi_path) || !file.exists(d_path)) {
+    warning(sprintf("Data files for %s not found. Skipping...", cond_str))
+    next
+  }
+  
+  # Define and create output directory
+  out_dir <- file.path(results_base, cond_str)
+  if (!dir.exists(out_dir)) dir.create(out_dir, recursive = TRUE)
+  
+  csv_file <- file.path(out_dir, sprintf("%s_adelie_results.csv", cond_str))
+  if (file.exists(csv_file)) file.remove(csv_file)
+  
+  # Load data for this condition
+  message("Loading RDS files...")
+  fi_list <- readRDS(fi_path)
+  d_list  <- readRDS(d_path)
+  
+  cond_t0 <- Sys.time()
+  message(sprintf("Processing %d samples in %d chunks of %d...", total_samples_to_run, length(chunks), chunk_size))
+  
+  for (chunk_idx in seq_along(chunks)) {
+    current_chunk_indices <- chunks[[chunk_idx]]
+    message(sprintf("  [%s] Processing Chunk %d/%d (Samples %d to %d)...",
+                    cond_str, chunk_idx, length(chunks), min(current_chunk_indices), max(current_chunk_indices)))
+    
+    d_chunk  <- d_list[current_chunk_indices]
+    fi_chunk <- fi_list[current_chunk_indices]
+    
+    chunk_results_list <- future_lapply(seq_along(current_chunk_indices), function(j) {
+      actual_sample_id <- current_chunk_indices[j]
+      process_stacked_selection(d_chunk[[j]], fi_chunk[[j]], actual_sample_id)
+    }, future.seed = TRUE)
+    
+    chunk_df <- bind_rows(chunk_results_list)
+    
+    write.table(chunk_df, file = csv_file, append = file.exists(csv_file),
+                sep = ",", row.names = FALSE, col.names = !file.exists(csv_file))
+    
+    rm(chunk_results_list, chunk_df, d_chunk, fi_chunk)
+    gc()
+  }
+  
+  rm(fi_list, d_list)
+  gc()
+  
+  message(sprintf("\nCompleted %s! Time taken: ", cond_str))
+  print(Sys.time() - cond_t0)
+}
+
+message("\nAll conditions finished processing!")
+plan(sequential)
+print(Sys.time() - total_t0)
+rm(list=ls())
+```
+
+# Plots
+
+## Model Fit
+```{r}
+library(adelie)
+library(tidyverse)
+
+base_dir <- "/Users/Jun/Desktop/PCT/WesterB"
+cond_str <- "cond01"
+
+message("Loading single sample for condition: ", cond_str)
+
+# Extract only the 1st element from the lists
+d_sample  <- readRDS(file.path(base_dir, sprintf("%s_select_imputed.rds", cond_str)))[[1]]
+fi_sample <- readRDS(file.path(base_dir, sprintf("%s_select_fi.rds", cond_str)))[[1]]
+
+X_cols <- c("Z", paste0("X", 1:20))
+
+# adelie 'levels': 1 for continuous, 2 for binary
+numLevels <- as.integer(sapply(X_cols, function(col) {
+  if (col %in% c("Z", paste0("X", 1:5), paste0("X", 11:15))) 2 else 1
+}))
+
+D <- length(d_sample)
+n <- nrow(d_sample[[1]])
+
+stacked_data <- do.call(rbind, d_sample)
+stacked_weights <- rep(fi_sample / D, times = D)
+
+# Generate subject-level folds
+set.seed(1000) # Fixed seed for reproducibility on this single plot
+subject_folds <- sample(rep(1:10, length.out = n))
+stacked_foldid <- rep(subject_folds, times = D)
+
+X_stacked <- as.matrix(stacked_data[, X_cols])
+Y_stacked <- as.numeric(stacked_data$Y)
+
+message("Fitting cv.glintnet... this may take a moment.")
+cv_fit <- cv.glintnet(
+  X_stacked,
+  glm = glm.gaussian(y = Y_stacked, weights = stacked_weights),
+  levels = numLevels,
+  foldid = stacked_foldid,
+  intr_keys = 1
+)
+
+# cv.glintnet stores lambda, cvm, cvsd, lambda.min, and lambda.1se
+plot_df <- tibble(
+  LogLambda = log(cv_fit$lambda),
+  MSE       = cv_fit$cvm,
+  SE        = cv_fit$cvsd,
+  Lower     = MSE - SE,
+  Upper     = MSE + SE
+)
+
+log_lambda_min <- log(cv_fit$lambda.min)
+log_lambda_1se <- log(cv_fit$lambda.1se)
+
+message("Generating plot...")
+cv_plot <- ggplot(plot_df, aes(x = LogLambda, y = MSE)) +
+  geom_point(color = "dodgerblue", size = 1.5) +
+  geom_line(color = "dodgerblue", alpha = 0.7) +
+  geom_errorbar(aes(ymin = Lower, ymax = Upper), width = 0.1, color = "gray50", alpha = 0.5) +
+  geom_vline(xintercept = log_lambda_min, linetype = "dashed", color = "firebrick", linewidth = 1) +
+  geom_vline(xintercept = log_lambda_1se, linetype = "dotted", color = "forestgreen", linewidth = 1) +
+  annotate("text", x = log_lambda_min, y = max(plot_df$Upper), label = "Min MSE", color = "firebrick", hjust = -0.1) +
+  annotate("text", x = log_lambda_1se, y = max(plot_df$Upper), label = "1-SE Rule", color = "forestgreen", hjust = -0.1) +
+  labs(
+    title = "Cross-Validation Curve (adelie cv.glintnet)",
+    subtitle = paste("Sample 1 from", cond_str),
+    x = "log(Lambda) (Penalty size - Sparsity increases to the right)",
+    y = "Cross-Validated Mean Squared Error"
+  ) +
+  theme_minimal()
+
+print(cv_plot)
+
+# Save the plot
+ggsave(
+  filename = "adelie_trn_curve.png", 
+  plot = cv_plot, 
+  width = 8, 
+  height = 6, 
+  dpi = 300,
+  bg = "white"
+)
+
+message("Plot saved successfully as 'adelie_trn_curve.png'")
+```
+
+## Missingness
+```{r}
+library(tidyverse)
+library(ggpattern)
+
+# --- 1. Define Input Paths ---
+base_dir_miss <- "/Users/Jun/Desktop/results"
+base_dir_comp <- "/Users/Jun/Desktop/PCT/Comp_results"
+
+counts_file_miss <- file.path(base_dir_miss, "Master_Feature_Counts.csv")
+counts_file_comp <- file.path(base_dir_comp, "Master_Feature_Counts.csv")
+
+# --- Define Output Path ---
+out_dir <- "/Users/Jun/Desktop"
+out_plot_path <- file.path(out_dir, "Plot_Interaction_Counts_N2000_Comp_vs_Miss_LargeText.png")
+
+# --- 2. Load and Tag Data ---
+# Load Missing Data (Cond 1 for 20%, Cond 7 for 40%)
+df_miss <- read_csv(counts_file_miss, show_col_types = FALSE) %>%
+  filter(Condition %in% c("cond01", "cond07")) %>%
+  mutate(Source = "Missing")
+
+# Load Complete Data (Cond 1)
+df_comp <- read_csv(counts_file_comp, show_col_types = FALSE) %>%
+  filter(Condition == "cond01") %>%
+  mutate(Source = "Complete")
+
+# --- 3. Combine and Clean Data ---
+true_ints <- c("Z_X1", "Z_X2", "Z_X6", "Z_X7", "Z_X8")
+all_features <- paste0("Z_X", 1:20) # Added for x-axis emphasis mapping
+
+df_combined <- bind_rows(df_miss, df_comp) %>%
+  mutate(Feature = str_replace(Feature, "X([0-9]+):Z", "Z_X\\1")) %>%
+  filter(str_detect(Feature, "^Z_X"))
+
+# Map Conditions to Clean Labels (N=2000 only)
+df_int_complete <- df_combined %>%
+  mutate(
+    Condition_Label = case_when(
+      Source == "Complete" & Condition == "cond01" ~ "Complete",
+      Source == "Missing" & Condition == "cond01" ~ "Miss = 20%",
+      Source == "Missing" & Condition == "cond07" ~ "Miss = 40%"
+    )
+  ) %>%
+  # Lock the factor levels to order by Missingness
+  mutate(
+    Condition_Label = factor(Condition_Label, levels = c(
+      "Complete", "Miss = 20%", "Miss = 40%"
+    )),
+    Feature = factor(Feature, levels = all_features),
+    Method = factor(Method, levels = c("LASSO", "aLASSO", "glinternet", "PS1"))
+  ) %>%
+  # Ensure all bars (even 0 counts) exist in the dataset structure
+  tidyr::complete(Condition_Label, Method, Feature, fill = list(Selection_Count = 0)) %>%
+  mutate(
+    # Convert 0 to NA to prevent ggpattern math crashes on blank bars
+    Selection_Count = ifelse(Selection_Count == 0, NA_real_, Selection_Count),
+    
+    # Calculate the selection rate
+    Selection_Rate = Selection_Count / 1000,
+    
+    Is_True = ifelse(Feature %in% true_ints, "True Interaction", "Noise Interaction"),
+    Is_True = factor(Is_True, levels = c("True Interaction", "Noise Interaction"))
+  )
+
+# Wrapped slightly tighter so the massive font doesn't bleed off the edges
+apa_note <- str_wrap(
+  "Note. Selection frequencies of interaction terms across 1,000 simulated samples. Line-shaded bars represent true active interactions (Z_X1, Z_X2, Z_X6, Z_X7, Z_X8); blank bars represent inactive noise interactions. Data represents a sample size of N = 2000, holding covariate correlation (ρ = 0.1) and signal-to-noise ratio (R² = 0.4) constant.", 
+  width = 120 
+)
+
+# Mapped y to Selection_Rate
+p_interactions <- ggplot(df_int_complete, aes(x = Feature, y = Selection_Rate, pattern = Is_True)) +
+  
+  geom_bar_pattern(
+    stat = "identity", 
+    color = "black",             
+    fill = "white",              
+    pattern_color = "black",     
+    pattern_fill = "black",      
+    pattern_angle = 45,          
+    pattern_density = 0.1,       
+    pattern_spacing = 0.02,      
+    linewidth = 0.3              
+  ) +
+  
+  # Methods on rows, Conditions on columns
+  facet_grid(Method ~ Condition_Label) +
+  
+  scale_pattern_manual(values = c("True Interaction" = "stripe", 
+                                  "Noise Interaction" = "none")) +
+  
+  # Y-axis mapped to rates (0 to 1) with 0.25 increments
+  scale_y_continuous(limits = c(0, 1), breaks = seq(0, 1, 0.25), expand = c(0, 0)) +
+  
+  labs(
+    title = "Impact of Missingness on Interaction Selection (N = 2000)",
+    x = "Interaction Feature",
+    y = "Selection Rate", # Updated label
+    pattern = "Variable Type",
+    caption = apa_note
+  ) +
+  theme_classic(base_size = 28) + # Massive base size
+  theme(
+    # CONDITIONAL EMPHASIS: Bold/black for true interactions, plain/gray for noise
+    axis.text.x = element_text(
+      angle = 90, 
+      vjust = 0.5, 
+      hjust = 1, 
+      size = 16, # Decreased to 16
+      face = ifelse(all_features %in% true_ints, "bold", "plain"),
+      color = ifelse(all_features %in% true_ints, "black", "gray40")
+    ),
+    axis.text.y = element_text(size = 22),                                     
+    axis.title.x = element_text(size = 28, face = "bold", margin = margin(t = 15)),
+    axis.title.y = element_text(size = 28, face = "bold", margin = margin(r = 15)),
+    
+    legend.position = "top", 
+    legend.title = element_text(face = "bold", size = 26),
+    legend.text = element_text(size = 24),
+    legend.key.size = unit(1.5, "cm"), 
+    
+    plot.caption = element_text(hjust = 0, size = 22, margin = margin(t = 25), lineheight = 1.2),
+    plot.title = element_text(face = "bold", size = 34, margin = margin(b = 25)),
+    
+    panel.border = element_rect(color = "black", fill = NA, linewidth = 1.2),
+    strip.background = element_rect(fill = "white", color = "black", linewidth = 1.2), # Changed fill to "white"
+    
+    strip.text.x = element_text(face = "bold", size = 26, lineheight = 1.2), 
+    strip.text.y = element_text(face = "bold", size = 26, angle = 270)       
+  )
+
+# Increased canvas size (18x16) to accommodate the massive text
+ggsave(out_plot_path, plot = p_interactions, width = 18, height = 16, dpi = 300)
+
+message("Plot saved to: ", out_plot_path)
+```
+
+## n
+```{r}
+library(tidyverse)
+library(ggpattern)
+
+base_dir <- "/Users/Jun/Desktop/results"
+counts_file <- file.path(base_dir, "Master_Feature_Counts.csv")
+
+df_counts <- read_csv(counts_file, show_col_types = FALSE)
+
+true_ints <- c("Z_X1", "Z_X2", "Z_X6", "Z_X7", "Z_X8")
+all_features <- paste0("Z_X", 1:20)
+
+df_int <- df_counts %>%
+  filter(Condition %in% c("cond01", "cond02", "cond03")) %>%
+  mutate(Feature = str_replace(Feature, "X([0-9]+):Z", "Z_X\\1")) %>%
+  filter(str_detect(Feature, "^Z_X")) %>%
+  mutate(Feature_Num = as.numeric(str_extract(Feature, "\\d+")))
+
+df_int_complete <- df_int %>%
+  mutate(Feature = factor(Feature, levels = all_features)) %>%
+  tidyr::complete(Condition, Method, Feature, fill = list(Selection_Count = 0)) %>%
+  mutate(
+    # Convert 0 to NA to prevent ggpattern math crashes on blank bars
+    Selection_Count = ifelse(Selection_Count == 0, NA_real_, Selection_Count),
+    
+    # NEW: Calculate the selection rate
+    Selection_Rate = Selection_Count / 1000,
+    
+    Is_True = ifelse(Feature %in% true_ints, "True Interaction", "Noise Interaction"),
+    Is_True = factor(Is_True, levels = c("True Interaction", "Noise Interaction")),
+    
+    # Method factor ensures order left to right on the columns
+    Method = factor(Method, levels = c("LASSO", "aLASSO", "glinternet", "PS1")),
+    
+    Condition_Label = case_when(
+      Condition == "cond01" ~ "N = 2000",
+      Condition == "cond02" ~ "N = 1000",
+      Condition == "cond03" ~ "N = 500"
+    ),
+    # Lock the factor levels to order rows top-to-bottom
+    Condition_Label = factor(Condition_Label, levels = c(
+      "N = 2000", 
+      "N = 1000", 
+      "N = 500"
+    ))
+  )
+
+apa_note <- str_wrap(
+  "Note. Selection frequencies of interaction terms across 1,000 simulated samples. Line-shaded bars represent true active interactions (Z_X1, Z_X2, Z_X6, Z_X7, Z_X8); blank bars represent inactive noise interactions. Holding covariate correlation (ρ = 0.1), missingness proportion (20%), and signal-to-noise ratio (R² = 0.4) constant.", 
+  width = 120
+)
+
+# UPDATED: map y to Selection_Rate
+p_interactions <- ggplot(df_int_complete, aes(x = Feature, y = Selection_Rate, pattern = Is_True)) +
+  
+  # Use ggpattern's geom_bar_pattern
+  geom_bar_pattern(
+    stat = "identity", 
+    color = "black",             # Outline color of the bars
+    fill = "white",              # Background color of all bars (keeps them white/transparent)
+    pattern_color = "black",     # Color of the stripes
+    pattern_fill = "black",      # Fill of the stripes
+    pattern_angle = 45,          # Angle of the stripes
+    pattern_density = 0.1,       # How thick the stripes are
+    pattern_spacing = 0.02,      # How closely packed the stripes are
+    linewidth = 0.3              # Border thickness
+  ) +
+  
+  # Methods on rows (y-axis), Conditions/Sample Sizes on columns (x-axis)
+  facet_grid(Condition_Label ~ Method) +
+  
+  # Map "stripe" to True, and "none" (blank) to Noise
+  scale_pattern_manual(values = c("True Interaction" = "stripe", 
+                                  "Noise Interaction" = "none")) +
+  
+  # UPDATED: Changed limits to 0-1 and breaks to 0.25 increments
+  scale_y_continuous(limits = c(0, 1), breaks = seq(0, 1, 0.25), expand = c(0, 0)) +
+  
+  # Labels and themes
+  labs(
+    title = "Impact of Sample Size on Interaction Selection",
+    x = "Interaction Feature",
+    y = "Selection Rate", # UPDATED LABEL
+    pattern = "Variable Type", 
+    caption = apa_note
+  ) +
+  theme_classic(base_size = 28) + 
+  theme(
+    # CONDITIONAL EMPHASIS: Bold/black for true interactions, plain/gray for noise
+    axis.text.x = element_text(
+      angle = 90, 
+      vjust = 0.5, 
+      hjust = 1, 
+      size = 16,
+      face = ifelse(all_features %in% true_ints, "bold", "plain"),
+      color = ifelse(all_features %in% true_ints, "black", "gray40")
+    ),
+    axis.text.y = element_text(size = 22),
+    axis.title.x = element_text(size = 28, face = "bold", margin = margin(t = 15)),
+    axis.title.y = element_text(size = 28, face = "bold", margin = margin(r = 15)),
+    
+    # Moved legend to the top
+    legend.position = "top",
+    legend.title = element_text(face = "bold", size = 26),
+    legend.text = element_text(size = 24),
+    legend.key.size = unit(1.5, "cm"), # Make legend boxes larger
+    legend.margin = margin(b = 15),    # Add a bit of space below the legend
+    
+    # Format the caption to look like an APA Note
+    plot.caption = element_text(hjust = 0, size = 22, margin = margin(t = 25), lineheight = 1.2),
+    plot.title = element_text(face = "bold", size = 34, margin = margin(b = 10)), 
+    
+    # Add borders back to the facets
+    panel.border = element_rect(color = "black", fill = NA, linewidth = 1.2),
+    strip.background = element_rect(fill = "white", color = "black", linewidth = 1.2),
+    
+    # Specific adjustments for row (y) vs column (x) facet labels
+    strip.text.x = element_text(face = "bold", size = 26, lineheight = 1.2),
+    strip.text.y = element_text(face = "bold", size = 26, angle = 270)
+  )
+
+out_dir <- "/Users/Jun/Desktop"
+out_plot_path <- file.path(out_dir, "Plot_Interaction_Counts_Cond1to3_RowsAndCols_LargeText.png")
+
+# An 18x18 aspect ratio works well for tall grids (4 rows, 3 columns)
+ggsave(out_plot_path, plot = p_interactions, width = 20, height = 16, dpi = 300)
+
+message("Plot saved to: ", out_plot_path)
+```
+
+## Rho
+```{r}
+library(tidyverse)
+library(ggpattern)
+
+base_dir <- "/Users/Jun/Desktop/results"
+counts_file <- file.path(base_dir, "Master_Feature_Counts.csv")
+
+df_counts <- read_csv(counts_file, show_col_types = FALSE)
+
+true_ints <- c("Z_X1", "Z_X2", "Z_X6", "Z_X7", "Z_X8")
+all_features <- paste0("Z_X", 1:20) # Added for x-axis emphasis mapping
+
+# Filter for only cond01 and cond04
+df_int <- df_counts %>%
+  filter(Condition %in% c("cond01", "cond04")) %>%
+  mutate(Feature = str_replace(Feature, "X([0-9]+):Z", "Z_X\\1")) %>%
+  filter(str_detect(Feature, "^Z_X")) %>%
+  mutate(Feature_Num = as.numeric(str_extract(Feature, "\\d+")))
+
+df_int_complete <- df_int %>%
+  mutate(Feature = factor(Feature, levels = all_features)) %>%
+  tidyr::complete(Condition, Method, Feature, fill = list(Selection_Count = 0)) %>%
+  mutate(
+    # Convert 0 to NA to prevent ggpattern math crashes on blank bars
+    Selection_Count = ifelse(Selection_Count == 0, NA_real_, Selection_Count),
+    
+    # NEW: Calculate the selection rate
+    Selection_Rate = Selection_Count / 1000,
+    
+    Is_True = ifelse(Feature %in% true_ints, "True Interaction", "Noise Interaction"),
+    Is_True = factor(Is_True, levels = c("True Interaction", "Noise Interaction")),
+    
+    # Method factor ensures order from top to bottom in facet_grid
+    Method = factor(Method, levels = c("LASSO", "aLASSO", "glinternet", "PS1")),
+    
+    # Update labels to reflect rho (predictor covariance)
+    Condition_Label = case_when(
+      Condition == "cond01" ~ "ρ = 0.1",
+      Condition == "cond04" ~ "ρ = 0.3"
+    ),
+    # Lock the factor levels so 0.1 appears on the left, 0.3 on the right
+    Condition_Label = factor(Condition_Label, levels = c("ρ = 0.1", "ρ = 0.3"))
+  )
+
+# Updated APA note 
+apa_note <- str_wrap(
+  "Note. Selection frequencies of interaction terms across 1,000 simulated samples. Line-shaded bars represent true active interactions (Z_X1, Z_X2, Z_X6, Z_X7, Z_X8); blank bars represent inactive noise interactions. Conditions vary by predictor covariance (ρ = 0.1 and 0.3, respectively) while holding sample size (N = 2000), missingness proportion (20%), and signal-to-noise ratio (R² = 0.4) constant.", 
+  width = 120
+)
+
+# UPDATED: map y to Selection_Rate
+p_interactions <- ggplot(df_int_complete, aes(x = Feature, y = Selection_Rate, pattern = Is_True)) +
+  
+  # Use ggpattern's geom_bar_pattern
+  geom_bar_pattern(
+    stat = "identity", 
+    color = "black",             # Outline color of the bars
+    fill = "white",              # Background color of all bars (keeps them white/transparent)
+    pattern_color = "black",     # Color of the stripes
+    pattern_fill = "black",      # Fill of the stripes
+    pattern_angle = 45,          # Angle of the stripes
+    pattern_density = 0.1,       # How thick the stripes are
+    pattern_spacing = 0.02,      # How closely packed the stripes are
+    linewidth = 0.3              # Border thickness
+  ) +
+  
+  # Method is on the rows (y-axis), Condition_Label is on the columns (x-axis)
+  facet_grid(Method ~ Condition_Label) +
+  
+  # Map "stripe" to True, and "none" (blank) to Noise
+  scale_pattern_manual(values = c("True Interaction" = "stripe", 
+                                  "Noise Interaction" = "none")) +
+  
+  # UPDATED: Changed limits to 0-1 and breaks to 0.25 increments
+  scale_y_continuous(limits = c(0, 1), breaks = seq(0, 1, 0.25), expand = c(0, 0)) +
+  
+  # Labels and themes
+  labs(
+    title = "Impact of Predictor Covariance on Interaction Selection",
+    x = "Interaction Feature",
+    y = "Selection Rate", # UPDATED LABEL
+    pattern = "Variable Type", 
+    caption = apa_note
+  ) +
+  theme_classic(base_size = 28) + # Massively increased base size
+  theme(
+    # CONDITIONAL EMPHASIS: Bold/black for true interactions, plain/gray for noise
+    axis.text.x = element_text(
+      angle = 90, 
+      vjust = 0.5, 
+      hjust = 1, 
+      size = 16, # Decreased to 16
+      face = ifelse(all_features %in% true_ints, "bold", "plain"),
+      color = ifelse(all_features %in% true_ints, "black", "gray40")
+    ),
+    axis.text.y = element_text(size = 22),
+    axis.title.x = element_text(size = 28, face = "bold", margin = margin(t = 15)),
+    axis.title.y = element_text(size = 28, face = "bold", margin = margin(r = 15)),
+    
+    # Legend at the top
+    legend.position = "top",
+    legend.title = element_text(face = "bold", size = 26),
+    legend.text = element_text(size = 24),
+    legend.key.size = unit(1.5, "cm"), # Make legend boxes larger
+    legend.margin = margin(b = 15),    # Add a bit of space below the legend
+    
+    # Format the caption to look like an APA Note
+    plot.caption = element_text(hjust = 0, size = 22, margin = margin(t = 25), lineheight = 1.2),
+    plot.title = element_text(face = "bold", size = 34, margin = margin(b = 10)), 
+    
+    # Add borders back to the facets
+    panel.border = element_rect(color = "black", fill = NA, linewidth = 1.2),
+    strip.background = element_rect(fill = "white", color = "black", linewidth = 1.2),
+    
+    # Specific adjustments for row (y) vs column (x) facet labels
+    strip.text.x = element_text(face = "bold", size = 26, lineheight = 1.2),
+    strip.text.y = element_text(face = "bold", size = 26, angle = 270)
+  )
+out_dir <- "/Users/Jun/Desktop"
+out_plot_path <- file.path(out_dir, "Plot_Interaction_Counts_Rho_RowsAndCols_LargeText.png")
+ggsave(out_plot_path, plot = p_interactions, width = 16, height = 18, dpi = 300)
+message("Plot saved to: ", out_plot_path)
+```
